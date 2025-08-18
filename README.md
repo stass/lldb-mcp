@@ -1,5 +1,6 @@
 # LLDB-MCP
 
+[![Trust Score](https://archestra.ai/mcp-catalog/api/badge/quality/stass/lldb-mcp)](https://archestra.ai/mcp-catalog/stass__lldb-mcp)
 ![Screenshot](screenshot.png)
 
 See it in acton here, automatically debugging a buffer overflow: https://x.com/full_duplex/status/1904770477698277847
