@@ -19,6 +19,54 @@ from mcp.server.fastmcp import FastMCP, Context
 # Global debug flag - set to False by default
 DEBUG = False
 
+# The allowed working directory, set at server startup to os.getcwd().
+# All file operations are restricted to this directory tree.
+ALLOWED_WORKING_DIR = os.path.realpath(os.getcwd())
+
+# The lldb binary path — not client-configurable.
+LLDB_PATH = os.environ.get("LLDB_MCP_LLDB_PATH", "lldb")
+
+# LLDB commands that grant shell/script access and must be blocked.
+_DANGEROUS_COMMAND_PATTERNS = [
+    re.compile(r"^\s*platform\s+shell\b", re.IGNORECASE),
+    re.compile(r"^\s*shell\b", re.IGNORECASE),
+    re.compile(r"^\s*script\b", re.IGNORECASE),
+    re.compile(r"^\s*command\s+script\b", re.IGNORECASE),
+    re.compile(r"^\s*command\s+source\b", re.IGNORECASE),
+    re.compile(r"^\s*process\s+launch.*--shell", re.IGNORECASE),
+]
+
+
+def sanitize_input(value: str) -> str:
+    """Strip newline and carriage-return characters to prevent LLDB command injection."""
+    return value.replace("\n", "").replace("\r", "")
+
+
+def validate_path_within_allowed_dir(path: str, base_dir: str | None = None) -> str:
+    """Resolve *path* relative to *base_dir* (default: ALLOWED_WORKING_DIR) and
+    ensure the result is inside ALLOWED_WORKING_DIR.  Returns the resolved
+    absolute path or raises ValueError."""
+    base = base_dir or ALLOWED_WORKING_DIR
+    if not os.path.isabs(path):
+        path = os.path.join(base, path)
+    resolved = os.path.realpath(path)
+    if not resolved.startswith(ALLOWED_WORKING_DIR + os.sep) and resolved != ALLOWED_WORKING_DIR:
+        raise ValueError(
+            f"Path '{path}' resolves to '{resolved}' which is outside the allowed "
+            f"working directory '{ALLOWED_WORKING_DIR}'"
+        )
+    return resolved
+
+
+def check_command_safety(command: str) -> None:
+    """Raise ValueError if *command* matches a dangerous LLDB command pattern."""
+    for pat in _DANGEROUS_COMMAND_PATTERNS:
+        if pat.search(command):
+            raise ValueError(
+                f"Blocked dangerous LLDB command: '{command.strip()}'. "
+                "Shell and script commands are not allowed for security reasons."
+            )
+
 def debug_log(message: str) -> None:
     """Print debug messages only when DEBUG flag is enabled"""
     if DEBUG:
@@ -26,10 +74,10 @@ def debug_log(message: str) -> None:
 
 # Class to handle LLDB sessions
 class LldbSession:
-    def __init__(self, session_id: str, lldb_path: str, working_dir: Optional[str] = None):
+    def __init__(self, session_id: str, working_dir: Optional[str] = None):
         self.id = session_id
-        self.lldb_path = lldb_path
-        self.working_dir = working_dir or os.getcwd()
+        self.lldb_path = LLDB_PATH
+        self.working_dir = working_dir or ALLOWED_WORKING_DIR
         self.process = None
         self.master_fd = None
         self.slave_fd = None
@@ -232,17 +280,22 @@ def get_session(ctx: Context, session_id: str) -> LldbSession:
 
 
 @mcp.tool()
-async def lldb_start(ctx: Context, lldb_path: str = "lldb", working_dir: str = None) -> str:
-    """Start a new LLDB session"""
+async def lldb_start(ctx: Context) -> str:
+    """Start a new LLDB session.
+
+    The session runs in the server's working directory and uses the
+    server-configured lldb binary (default: "lldb", override via
+    LLDB_MCP_LLDB_PATH env var).
+    """
     session_id = str(uuid.uuid4())
     debug_log(f"Starting new LLDB session with ID: {session_id}")
-    
+
     try:
         # Verify lldb path
         try:
-            debug_log(f"Verifying lldb path: {lldb_path}")
+            debug_log(f"Verifying lldb path: {LLDB_PATH}")
             proc = await asyncio.create_subprocess_exec(
-                lldb_path, "--version",
+                LLDB_PATH, "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -252,22 +305,20 @@ async def lldb_start(ctx: Context, lldb_path: str = "lldb", working_dir: str = N
                 debug_log(f"Received response from lldb")
                 if proc.returncode != 0:
                     error_msg = stderr.decode('utf-8', errors='replace').strip()
-                    return f"Failed to start LLDB: Invalid lldb path '{lldb_path}'. Error: {error_msg}"
+                    return f"Failed to start LLDB: Invalid lldb path '{LLDB_PATH}'. Error: {error_msg}"
             except asyncio.TimeoutError:
                 debug_log("Timeout while verifying lldb path")
                 proc.kill()
                 await proc.wait()
-                return f"Failed to start LLDB: Timeout while verifying lldb path '{lldb_path}'"
+                return f"Failed to start LLDB: Timeout while verifying lldb path '{LLDB_PATH}'"
         except Exception as e:
             debug_log(f"Error verifying lldb path: {str(e)}")
-            return f"Failed to start LLDB: Invalid lldb path '{lldb_path}'. Error: {str(e)}"
-        
-        # Use provided working directory or current dir
-        working_dir = working_dir or os.getcwd()
-        debug_log(f"Using working directory: {working_dir}")
-        
+            return f"Failed to start LLDB: Invalid lldb path '{LLDB_PATH}'. Error: {str(e)}"
+
+        debug_log(f"Using working directory: {ALLOWED_WORKING_DIR}")
+
         # Create new LLDB session
-        session = LldbSession(session_id=session_id, lldb_path=lldb_path, working_dir=working_dir)
+        session = LldbSession(session_id=session_id, working_dir=ALLOWED_WORKING_DIR)
         debug_log(f"Created new LLDB session")
         
         # Start LLDB process with timeout
@@ -299,17 +350,16 @@ async def lldb_load(ctx: Context, session_id: str, program: str, arguments: List
     """Load a program into LLDB"""
     try:
         session = get_session(ctx, session_id)
-        
-        # Normalize path if working directory is set
-        if session.working_dir and not os.path.isabs(program):
-            program = os.path.join(session.working_dir, program)
-        
+
+        program = sanitize_input(program)
+        program = validate_path_within_allowed_dir(program, session.working_dir)
+
         # Create target
-        output = await session.execute_command(f"file \"{program}\"")
+        output = await session.execute_command(f'file "{program}"')
         
         # Set program arguments if provided
         if arguments:
-            args_str = " ".join(f'"{arg}"' for arg in arguments)
+            args_str = " ".join(f'"{sanitize_input(arg)}"' for arg in arguments)
             args_output = await session.execute_command(f"settings set -- target.run-args {args_str}")
             output += f"\n{args_output}"
         
@@ -326,9 +376,15 @@ async def lldb_load(ctx: Context, session_id: str, program: str, arguments: List
 
 @mcp.tool()
 async def lldb_command(ctx: Context, session_id: str, command: str) -> str:
-    """Execute an LLDB command"""
+    """Execute an LLDB command.
+
+    Certain dangerous commands (shell escapes, scripting) are blocked
+    for security reasons.
+    """
     try:
         session = get_session(ctx, session_id)
+        command = sanitize_input(command)
+        check_command_safety(command)
         output = await session.execute_command(command)
         return f"Command: {command}\n\nOutput:\n{output}"
     
@@ -371,12 +427,63 @@ def lldb_list_sessions(ctx: Context) -> str:
 
 @mcp.tool()
 async def lldb_attach(ctx: Context, session_id: str, pid: int) -> str:
-    """Attach to a running process"""
+    """Attach to a running process.
+
+    For security, the target process must have been launched from (cwd)
+    within the server's allowed working directory.
+    """
     try:
         session = get_session(ctx, session_id)
+
+        # Validate that the process's cwd or executable is inside ALLOWED_WORKING_DIR.
+        try:
+            proc_cwd = os.path.realpath(f"/proc/{pid}/cwd") if os.path.exists(f"/proc/{pid}/cwd") else None
+            proc_exe = os.path.realpath(f"/proc/{pid}/exe") if os.path.exists(f"/proc/{pid}/exe") else None
+
+            # macOS: /proc doesn't exist, use lsof to find cwd
+            if proc_cwd is None and sys.platform == "darwin":
+                try:
+                    result = await asyncio.create_subprocess_exec(
+                        "lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    stdout, _ = await asyncio.wait_for(result.communicate(), timeout=5.0)
+                    for line in stdout.decode().splitlines():
+                        if line.startswith("n"):
+                            proc_cwd = os.path.realpath(line[1:])
+                            break
+                except Exception:
+                    pass
+
+            if proc_cwd is None and proc_exe is None:
+                return (
+                    f"Cannot verify process {pid}'s working directory. "
+                    "Attach is only allowed for processes running within the "
+                    f"server's working directory: {ALLOWED_WORKING_DIR}"
+                )
+
+            cwd_ok = proc_cwd and (
+                proc_cwd == ALLOWED_WORKING_DIR or
+                proc_cwd.startswith(ALLOWED_WORKING_DIR + os.sep)
+            )
+            exe_ok = proc_exe and (
+                proc_exe == ALLOWED_WORKING_DIR or
+                proc_exe.startswith(ALLOWED_WORKING_DIR + os.sep)
+            )
+
+            if not cwd_ok and not exe_ok:
+                return (
+                    f"Process {pid} is not running within the allowed working "
+                    f"directory '{ALLOWED_WORKING_DIR}'. "
+                    f"Process cwd: {proc_cwd}, exe: {proc_exe}. Attach denied."
+                )
+        except PermissionError:
+            return f"Insufficient permissions to verify process {pid}'s directory. Attach denied."
+
         output = await session.execute_command(f"process attach -p {pid}")
         return f"Attached to process {pid}\n\nOutput:\n{output}"
-    
+
     except ValueError as e:
         return str(e)
     except Exception as e:
@@ -388,12 +495,17 @@ async def lldb_load_core(ctx: Context, session_id: str, program: str, core_path:
     """Load a core dump file"""
     try:
         session = get_session(ctx, session_id)
-        
+
+        program = sanitize_input(program)
+        core_path = sanitize_input(core_path)
+        program = validate_path_within_allowed_dir(program, session.working_dir)
+        core_path = validate_path_within_allowed_dir(core_path, session.working_dir)
+
         # First load the program
-        file_output = await session.execute_command(f"file \"{program}\"")
-        
+        file_output = await session.execute_command(f'file "{program}"')
+
         # Then load the core file
-        core_output = await session.execute_command(f"target core \"{core_path}\"")
+        core_output = await session.execute_command(f'target core "{core_path}"')
         
         # Get backtrace to show initial state
         backtrace_output = await session.execute_command("bt")
@@ -411,17 +523,19 @@ async def lldb_set_breakpoint(ctx: Context, session_id: str, location: str, cond
     """Set a breakpoint"""
     try:
         session = get_session(ctx, session_id)
-        
+        location = sanitize_input(location)
+
         # Set breakpoint
-        output = await session.execute_command(f"breakpoint set --name \"{location}\"")
-        
+        output = await session.execute_command(f'breakpoint set --name "{location}"')
+
         # Set condition if provided
         if condition:
+            condition = sanitize_input(condition)
             # Extract breakpoint number from output (example: "Breakpoint 1: where = ...")
             match = re.search(r"Breakpoint (\d+):", output)
             if match:
                 bp_num = match.group(1)
-                condition_output = await session.execute_command(f"breakpoint modify -c \"{condition}\" {bp_num}")
+                condition_output = await session.execute_command(f'breakpoint modify -c "{condition}" {bp_num}')
                 output += f"\n{condition_output}"
         
         return f"Breakpoint set at: {location}{' with condition: ' + condition if condition else ''}\n\nOutput:\n{output}"
@@ -517,6 +631,7 @@ async def lldb_print(ctx: Context, session_id: str, expression: str) -> str:
     """Print value of expression"""
     try:
         session = get_session(ctx, session_id)
+        expression = sanitize_input(expression)
         output = await session.execute_command(f"p {expression}")
         return f"Print {expression}:\n\n{output}"
     
@@ -547,6 +662,8 @@ async def lldb_examine(ctx: Context, session_id: str, expression: str, format: s
         # Get LLDB format or default to hex
         lldb_format = format_map.get(format, "x")
         
+        expression = sanitize_input(expression)
+
         # Build memory examine command
         command = f"memory read -f {lldb_format} -c {count} {expression}"
         output = await session.execute_command(command)
@@ -568,6 +685,7 @@ async def lldb_info_registers(ctx: Context, session_id: str, register: str = Non
        # Build register info command
        command = "register read"
        if register:
+           register = sanitize_input(register)
            command += f" {register}"
        
        output = await session.execute_command(command)
@@ -593,7 +711,8 @@ async def lldb_watchpoint(ctx: Context, session_id: str, expression: str, watch_
        }
        
        option = watch_options.get(watch_type, "w")
-       
+       expression = sanitize_input(expression)
+
        output = await session.execute_command(f"watchpoint set expression -- {expression} -w {option}")
        return f"Watchpoint set on {expression} (type: {watch_type})\n\nOutput:\n{output}"
    
@@ -719,6 +838,7 @@ async def lldb_expression(ctx: Context, session_id: str, expression: str) -> str
    """Evaluate an expression in the current frame"""
    try:
        session = get_session(ctx, session_id)
+       expression = sanitize_input(expression)
        output = await session.execute_command(f"expression -- {expression}")
        return f"Expression evaluation: {expression}\n\nOutput:\n{output}"
    
@@ -755,6 +875,7 @@ async def lldb_disassemble(ctx: Context, session_id: str, location: str = None, 
        # Build disassemble command
        command = "disassemble"
        if location:
+           location = sanitize_input(location)
            command += f" --name {location}"
        command += f" -c {count}"
        
@@ -776,6 +897,7 @@ async def lldb_help(ctx: Context, session_id: str, command: str = None) -> str:
        debug_log(f"Getting help for command: {command}")
        
        if command:
+           command = sanitize_input(command)
            output = await session.execute_command(f"help {command}")
            return f"Help for '{command}':\n\n{output}"
        else:
